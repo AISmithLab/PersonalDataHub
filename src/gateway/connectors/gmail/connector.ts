@@ -253,16 +253,41 @@ function extractTextBody(payload?: gmail_v1.Schema$MessagePart): string {
   return '';
 }
 
-function stripHtml(html: string): string {
-  return html
-    .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<\/p>/gi, '\n')
-    .replace(/<[^>]+>/g, '')
+function decodeEntities(text: string): string {
+  return text
     .replace(/&nbsp;/g, ' ')
-    .replace(/&amp;/g, '&')
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16)))
+    .replace(/&amp;/g, '&');
+}
+
+/**
+ * HTML to plain text for an email that has no text part. A link keeps its address next
+ * to its text ("Complete your recommendation (https://...)"): many messages (portals,
+ * recommendation requests) are a button and nothing else, and without the address an
+ * agent reading the email cannot act on it.
+ */
+function stripHtml(html: string): string {
+  return decodeEntities(
+    html
+      .replace(/<(style|script|head)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
+      .replace(/<a\b[^>]*?\bhref\s*=\s*(["'])(.*?)\1[^>]*>([\s\S]*?)<\/a>/gi, (_, _q, href: string, inner: string) => {
+        const text = inner.replace(/<[^>]+>/g, '').trim();
+        const url = decodeEntities(href.trim());
+        if (!/^https?:\/\//i.test(url)) return text;
+        if (!text || decodeEntities(text) === url) return url;
+        return `${text} (${url})`;
+      })
+      .replace(/<br\s*\/?>/gi, '\n')
+      .replace(/<\/(p|div|tr|li|h[1-6])>/gi, '\n')
+      .replace(/<[^>]+>/g, ''),
+  )
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
     .trim();
 }
 

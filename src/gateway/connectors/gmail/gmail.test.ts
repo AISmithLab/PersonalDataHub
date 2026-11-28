@@ -139,3 +139,40 @@ describe('Gmail Connector', () => {
     expect(row.data.author_email).toBe('plainuser@example.com');
   });
 });
+
+describe('email body from an HTML-only message', () => {
+  const htmlMessage = (html: string) => ({
+    id: 'h1',
+    threadId: 't1',
+    internalDate: '1764000000000',
+    labelIds: ['INBOX'],
+    payload: {
+      mimeType: 'text/html',
+      headers: [{ name: 'Subject', value: 'Complete your recommendation' }, { name: 'From', value: 'Admissions <apply@osu.example>' }],
+      body: { data: Buffer.from(html).toString('base64url') },
+    },
+  });
+
+  it('keeps the address behind a link, next to its text', () => {
+    const row = mapGmailMessage(htmlMessage('<p>Dear recommender,</p><p><a href="https://apply.osu.example/rec?r=abc123&amp;x=1" style="color:#fff">Complete your recommendation</a></p>'));
+    const body = (row.data as { body: string }).body;
+    expect(body).toContain('Complete your recommendation (https://apply.osu.example/rec?r=abc123&x=1)');
+    expect(body).toContain('Dear recommender,');
+  });
+
+  it('shows a bare link once, drops style and script text, and decodes numeric entities', () => {
+    const html = '<style>.btn{color:red}</style><script>var x=1</script><p>Visit <a href="https://a.example/x">https://a.example/x</a> &#8212; it&#39;s ready</p>';
+    const body = (mapGmailMessage(htmlMessage(html)).data as { body: string }).body;
+    expect(body).toContain('Visit https://a.example/x');
+    expect(body).not.toContain('https://a.example/x (https://a.example/x)');
+    expect(body).not.toContain('color:red');
+    expect(body).not.toContain('var x');
+    expect(body).toContain('— it\'s ready');
+  });
+
+  it('leaves mailto and anchor-only links as their text', () => {
+    const html = '<a href="mailto:a@b.c">Email us</a> <a href="#top">Top</a>';
+    const body = (mapGmailMessage(htmlMessage(html)).data as { body: string }).body;
+    expect(body).toBe('Email us Top');
+  });
+});
