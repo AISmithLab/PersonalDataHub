@@ -7,16 +7,15 @@
  *   npx pdh start              Start the server in the background
  *   npx pdh stop               Stop the background server
  *   npx pdh status             Check if the server is running
- *   npx pdh mcp                Start a stdio MCP server for agent access
  *   npx pdh install-service    Install a systemd/launchd service for auto-start
  *   npx pdh uninstall-service  Remove the auto-start service
  *   npx pdh reset              Remove all generated files and start fresh
  */
 
 import { randomBytes } from 'node:crypto';
-import { existsSync, writeFileSync, readFileSync, unlinkSync, mkdirSync, realpathSync } from 'node:fs';
+import { existsSync, writeFileSync, readFileSync, unlinkSync, mkdirSync, realpathSync, openSync, closeSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { resolve, join } from 'node:path';
+import { resolve, join, dirname, extname } from 'node:path';
 import { homedir } from 'node:os';
 import { spawn, execSync } from 'node:child_process';
 import { getDb } from './database/db.js';
@@ -25,7 +24,8 @@ import { osUserExists, createOsUser, lockdownFiles, checkProcessOwner, PDH_USER,
 
 // --- Config file path ---
 
-export const CONFIG_DIR = join(homedir(), '.pdh');
+// PDH_CONFIG_DIR lets tests (and unusual setups) keep this out of the real home directory.
+export const CONFIG_DIR = process.env.PDH_CONFIG_DIR ?? join(homedir(), '.pdh');
 export const CONFIG_PATH = join(CONFIG_DIR, 'config.json');
 const PID_PATH = join(CONFIG_DIR, 'server.pid');
 
@@ -96,8 +96,7 @@ export interface InitOptions {
  * Bootstrap a new PersonalDataHub installation.
  *
  * Generates a master secret, writes .env and hub-config.yaml,
- * initializes the database, creates the first API key,
- * and writes config to ~/.pdh/config.json.
+ * initializes the database, and writes config to ~/.pdh/config.json.
  */
 export async function init(targetDir?: string, options?: InitOptions): Promise<InitResult> {
   const dir = targetDir ?? process.cwd();
@@ -179,7 +178,8 @@ export async function init(targetDir?: string, options?: InitOptions): Promise<I
   const db = getDb(dbPath);
   db.close();
 
-  // Write config file for auto-discovery by agents
+  // Remember where the hub lives, so start/stop/reset work from any directory.
+  // Agents do not read this file; they register through a join link.
   const hubUrl = `http://localhost:${port}`;
   writeConfig({ hubUrl, hubDir: dir });
 
@@ -194,12 +194,32 @@ export async function init(targetDir?: string, options?: InitOptions): Promise<I
  * via `sudo -u` for process isolation. Otherwise runs as the current user.
  * Writes the PID to ~/.pdh/server.pid.
  */
+/**
+ * The server that ships with this pdh: index.js next to this cli.js. The hub folder holds the
+ * owner's config and database, not code, so a stale copy of the repo there must never decide
+ * which version runs.
+ */
+export function serverEntry(): string {
+  const self = fileURLToPath(import.meta.url);
+  return join(dirname(self), `index${extname(self)}`);
+}
+
+/** Where the background server writes its output: pdh.log in the hub folder. */
+export function serverLogPath(hubDir: string): string {
+  return join(hubDir, 'pdh.log');
+}
+
+/** Opens the server log for appending, owner-only. */
+export function openServerLog(hubDir: string): number {
+  return openSync(serverLogPath(hubDir), 'a', 0o600);
+}
+
 export function startBackground(hubDir?: string): { pid: number; hubDir: string; isolated: boolean } {
   const dir = hubDir ?? readConfig()?.hubDir ?? process.cwd();
-  const indexPath = resolve(dir, 'dist', 'index.js');
+  const indexPath = serverEntry();
 
   if (!existsSync(indexPath)) {
-    throw new Error(`Server entry not found at ${indexPath}. Run 'pnpm build' first.`);
+    throw new Error(`Server entry not found at ${indexPath}. Build PersonalDataHub first (npm run build).`);
   }
 
   // Check if already running
@@ -208,6 +228,7 @@ export function startBackground(hubDir?: string): { pid: number; hubDir: string;
     throw new Error(`Server is already running (PID ${existing}). Run 'npx pdh stop' first.`);
   }
 
+  const log = openServerLog(dir);
   const alreadyPdh = isRunningAsPdhUser();
   const isolated = !alreadyPdh && osUserExists();
   let child;
@@ -218,19 +239,21 @@ export function startBackground(hubDir?: string): { pid: number; hubDir: string;
     child = spawn('sudo', ['-n', '-u', PDH_USER, 'node', indexPath], {
       cwd: dir,
       detached: true,
-      stdio: 'ignore',
+      stdio: ['ignore', log, log],
     });
   } else {
     // Running as personaldatahub directly, or no dedicated user — launch node directly
     child = spawn('node', [indexPath], {
       cwd: dir,
       detached: true,
-      stdio: 'ignore',
+      // Output goes to pdh.log, so a server that stops leaves a reason behind.
+      stdio: ['ignore', log, log],
       env: { ...process.env },
     });
   }
 
   child.unref();
+  closeSync(log); // the child has its own copy
 
   const pid = child.pid!;
   mkdirSync(CONFIG_DIR, { recursive: true });
@@ -350,7 +373,7 @@ export function installService(hubDir?: string): { platform: string; servicePath
       'Type=simple',
       `User=${PDH_USER}`,
       `WorkingDirectory=${dir}`,
-      `ExecStart=${nodePath} dist/index.js`,
+      `ExecStart=${nodePath} ${serverEntry()}`,
       'Restart=on-failure',
       'RestartSec=5',
       '',
@@ -379,7 +402,7 @@ export function installService(hubDir?: string): { platform: string; servicePath
       '  <key>ProgramArguments</key>',
       '  <array>',
       `    <string>${nodePath}</string>`,
-      '    <string>dist/index.js</string>',
+      `    <string>${serverEntry()}</string>`,
       '  </array>',
       '  <key>RunAtLoad</key>',
       '  <true/>',
@@ -495,14 +518,6 @@ if (isDirectRun) {
     } else {
       console.log('\n  PersonalDataHub server is not running.\n');
     }
-  } else if (command === 'mcp') {
-    try {
-      const { startMcpServer } = await import('./ai/mcp/server.js');
-      await startMcpServer();
-    } catch (err) {
-      console.error(`Error: ${(err as Error).message}`);
-      process.exit(1);
-    }
   } else if (command === 'install-service') {
     try {
       const result = installService();
@@ -562,7 +577,6 @@ if (isDirectRun) {
     console.log('  npx pdh start             Start the server in the background');
     console.log('  npx pdh stop              Stop the background server');
     console.log('  npx pdh status            Check if the server is running');
-    console.log('  npx pdh mcp               Start a stdio MCP server for agent access');
     console.log('  npx pdh install-service   Install a systemd/launchd service for auto-start');
     console.log('  npx pdh uninstall-service Remove the auto-start service');
     console.log('  npx pdh reset             Remove all generated files and start fresh');

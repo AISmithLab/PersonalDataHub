@@ -1,9 +1,16 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { join } from 'node:path';
+import { homedir } from 'node:os';
 import { rmSync, readFileSync, existsSync, writeFileSync } from 'node:fs';
 import Database from 'better-sqlite3';
 import { init, reset, writeConfig, readConfig, CONFIG_PATH, CONFIG_DIR } from './cli.js';
 import { makeTmpDir } from './test-utils.js';
+
+describe('test isolation', () => {
+  it('does not use the real ~/.pdh', () => {
+    expect(CONFIG_DIR).not.toBe(join(homedir(), '.pdh'));
+  });
+});
 
 describe('CLI init', () => {
   let tmpDir: string;
@@ -70,7 +77,12 @@ describe('CLI init', () => {
     const config = JSON.parse(readFileSync(CONFIG_PATH, 'utf-8'));
     expect(config.hubUrl).toBe('http://localhost:3000');
     expect(config.hubDir).toBe(tmpDir);
-    expect(config).not.toHaveProperty('apiKey');
+    // Agents register through join links; nothing agent-related is written here.
+    expect(Object.keys(config).sort()).toEqual(['hubDir', 'hubUrl']);
+    const db = new Database(result.dbPath);
+    const agents = db.prepare('SELECT COUNT(*) AS n FROM agents').get() as { n: number };
+    db.close();
+    expect(agents.n).toBe(0);
   });
 
   it('writes config with custom port', async () => {
@@ -187,5 +199,38 @@ describe('Config file', () => {
     // May or may not be null depending on whether init was run before
     // Just ensure it doesn't throw
     expect(config === null || typeof config === 'object').toBe(true);
+  });
+});
+
+describe('which server code pdh runs', () => {
+  it('is the server that ships with this pdh, not a copy inside the hub folder', async () => {
+    const { serverEntry } = await import('./cli.js');
+    const entry = serverEntry();
+    // Next to cli itself: src/index.ts under the tests, dist/index.js when installed.
+    expect(entry).toBe(join(__dirname, 'index.ts'));
+    const hubDir = makeTmpDir();
+    try {
+      expect(entry.startsWith(hubDir)).toBe(false);
+    } finally {
+      rmSync(hubDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('the background server keeps a log', () => {
+  it('appends the server output to pdh.log in the hub folder', async () => {
+    const { serverLogPath, openServerLog } = await import('./cli.js');
+    const dir = makeTmpDir();
+    try {
+      expect(serverLogPath(dir)).toBe(join(dir, 'pdh.log'));
+      writeFileSync(join(dir, 'pdh.log'), 'earlier run\n');
+      const fd = openServerLog(dir);
+      const { writeSync, closeSync } = await import('node:fs');
+      writeSync(fd, 'this run\n');
+      closeSync(fd);
+      expect(readFileSync(join(dir, 'pdh.log'), 'utf8')).toBe('earlier run\nthis run\n');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
