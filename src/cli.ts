@@ -15,7 +15,7 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync, writeFileSync, readFileSync, unlinkSync, mkdirSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { resolve, join } from 'node:path';
+import { resolve, join, dirname, extname } from 'node:path';
 import { homedir } from 'node:os';
 import { spawn, execSync } from 'node:child_process';
 import { getDb } from './database/db.js';
@@ -194,12 +194,22 @@ export async function init(targetDir?: string, options?: InitOptions): Promise<I
  * via `sudo -u` for process isolation. Otherwise runs as the current user.
  * Writes the PID to ~/.pdh/server.pid.
  */
+/**
+ * The server that ships with this pdh: index.js next to this cli.js. The hub folder holds the
+ * owner's config and database, not code, so a stale copy of the repo there must never decide
+ * which version runs.
+ */
+export function serverEntry(): string {
+  const self = fileURLToPath(import.meta.url);
+  return join(dirname(self), `index${extname(self)}`);
+}
+
 export function startBackground(hubDir?: string): { pid: number; hubDir: string; isolated: boolean } {
   const dir = hubDir ?? readConfig()?.hubDir ?? process.cwd();
-  const indexPath = resolve(dir, 'dist', 'index.js');
+  const indexPath = serverEntry();
 
   if (!existsSync(indexPath)) {
-    throw new Error(`Server entry not found at ${indexPath}. Run 'pnpm build' first.`);
+    throw new Error(`Server entry not found at ${indexPath}. Build PersonalDataHub first (npm run build).`);
   }
 
   // Check if already running
@@ -350,7 +360,7 @@ export function installService(hubDir?: string): { platform: string; servicePath
       'Type=simple',
       `User=${PDH_USER}`,
       `WorkingDirectory=${dir}`,
-      `ExecStart=${nodePath} dist/index.js`,
+      `ExecStart=${nodePath} ${serverEntry()}`,
       'Restart=on-failure',
       'RestartSec=5',
       '',
@@ -379,7 +389,7 @@ export function installService(hubDir?: string): { platform: string; servicePath
       '  <key>ProgramArguments</key>',
       '  <array>',
       `    <string>${nodePath}</string>`,
-      '    <string>dist/index.js</string>',
+      `    <string>${serverEntry()}</string>`,
       '  </array>',
       '  <key>RunAtLoad</key>',
       '  <true/>',

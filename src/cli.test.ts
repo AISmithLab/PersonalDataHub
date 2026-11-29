@@ -201,3 +201,18 @@ describe('Config file', () => {
     expect(config === null || typeof config === 'object').toBe(true);
   });
 });
+
+describe('which server code pdh runs', () => {
+  it('is the server that ships with this pdh, not a copy inside the hub folder', async () => {
+    const { serverEntry } = await import('./cli.js');
+    const entry = serverEntry();
+    // Next to cli itself: src/index.ts under the tests, dist/index.js when installed.
+    expect(entry).toBe(join(__dirname, 'index.ts'));
+    const hubDir = makeTmpDir();
+    try {
+      expect(entry.startsWith(hubDir)).toBe(false);
+    } finally {
+      rmSync(hubDir, { recursive: true, force: true });
+    }
+  });
+});
