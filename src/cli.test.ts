@@ -216,3 +216,21 @@ describe('which server code pdh runs', () => {
     }
   });
 });
+
+describe('the background server keeps a log', () => {
+  it('appends the server output to pdh.log in the hub folder', async () => {
+    const { serverLogPath, openServerLog } = await import('./cli.js');
+    const dir = makeTmpDir();
+    try {
+      expect(serverLogPath(dir)).toBe(join(dir, 'pdh.log'));
+      writeFileSync(join(dir, 'pdh.log'), 'earlier run\n');
+      const fd = openServerLog(dir);
+      const { writeSync, closeSync } = await import('node:fs');
+      writeSync(fd, 'this run\n');
+      closeSync(fd);
+      expect(readFileSync(join(dir, 'pdh.log'), 'utf8')).toBe('earlier run\nthis run\n');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
